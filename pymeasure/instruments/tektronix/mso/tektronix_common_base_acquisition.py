@@ -45,12 +45,15 @@ class Acquisition(sub_system.CommandGroupSubSystem):
     - Set acquisition parameters
     """
 
-    state = Instrument.measurement(
+    settings = Instrument.measurement(
         'ACQuire?',
-        """Queries the current acquisition state.
-        
-        Returns the current acquisition state.
-        """
+        """Queries the current acquisition settings.
+
+        Returns all acquisition settings as one semicolon-separated string.
+        For the run/stop state use :attr:`state`.
+        """,
+        cast=str,
+        maxsplit=0,
     )
 
     fastacq_palette = Instrument.control(
