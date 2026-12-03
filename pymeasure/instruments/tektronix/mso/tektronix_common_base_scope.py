@@ -195,8 +195,17 @@ class TektronixBaseScope(IEEE4882Mixin, Instrument):
 
         ``FILESystem:MKDir`` on an existing directory leaves error 257 in the event
         queue, so the directory is only created after checking it does not exist.
+
+        Best-effort, like the rest of the constructor's side effects: if the listing
+        cannot be read, the failure is reported through ``hook_log`` and the setup is
+        skipped. Construction never fails because of it.
         """
-        if self._directory_exists(dir_path):
+        try:
+            exists = self._directory_exists(dir_path)
+        except Exception as e:
+            if hook_log: hook_log('error', f"Could not check scope temp directory {dir_path}: {e}")
+            return
+        if exists:
             if hook_log: hook_log('info', f"Scope temp directory exists: {dir_path}")
         else:
             self.write(f'FILESystem:MKDir "{dir_path}"')

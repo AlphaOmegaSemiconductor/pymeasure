@@ -85,6 +85,15 @@ def test_init_creates_missing_temp_dir(listing):
         pass
 
 
+def test_init_survives_an_unreadable_directory_listing():
+    # Mirrors tests/instruments/test_all_instruments.py, which builds every instrument
+    # with a MagicMock adapter: the LDIR? reply is then not a string.
+    scope = TektronixBaseScope(adapter=MagicMock())
+    assert not any(
+        "MKDir" in str(call) for call in scope.adapter.write.call_args_list
+    ), "MKDir must not be sent when the directory listing could not be read"
+
+
 def test_directory_exists_is_case_insensitive():
     pairs = [('FILESystem:CWD "C:/"', None), ("FILESystem:LDIR?", '"TEMP;DIR;4096;x;y"')]
     with _scope(pairs) as scope:
