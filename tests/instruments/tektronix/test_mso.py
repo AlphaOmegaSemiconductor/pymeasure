@@ -24,10 +24,18 @@
 """Protocol tests for the Tektronix 4/5/6 Series MSO base driver."""
 
 from contextlib import AbstractContextManager
+from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
+from pyvisa import constants as visa_constants
+from pyvisa.errors import VisaIOError
+from pyvisa.resources import MessageBasedResource
 
-from pymeasure.instruments.tektronix.mso import TektronixBaseScope
+from pymeasure.instruments.tektronix.mso import TektronixBaseScope, WaveformPreamble
+from pymeasure.instruments.tektronix.mso.tektronix_common_base_waveform_transfer import (
+    PREAMBLE_QUERY,
+)
 from pymeasure.test import expected_protocol
 
 # FILESystem:LDIR? replies captured from an MSO58B (FW 2.0.3.950), trimmed.
@@ -100,3 +108,312 @@ def test_acquisition_state_reads_run_stop_flag():
 def test_acquisition_state_setter():
     with _scope([("ACQuire:STATE STOP", None)]) as scope:
         scope.acquisition.state = "STOP"
+
+
+STOP_WHEN_RUNNING = [("ACQuire:STATE?", "1"), ("ACQuire:STATE STOP", None), ("*OPC?", "1")]
+
+
+def test_acquisition_stopped_restarts_a_running_scope():
+    with _scope(STOP_WHEN_RUNNING + [("ACQuire:STATE RUN", None)]) as scope:
+        with scope.acquisition.stopped():
+            pass
+
+
+def test_acquisition_stopped_leaves_a_stopped_scope_stopped():
+    pairs = [("ACQuire:STATE?", "0"), ("ACQuire:STATE STOP", None), ("*OPC?", "1")]
+    with _scope(pairs) as scope:
+        with scope.acquisition.stopped():
+            pass
+
+
+def test_acquisition_stopped_restarts_when_the_block_raises():
+    with _scope(STOP_WHEN_RUNNING + [("ACQuire:STATE RUN", None)]) as scope:
+        with pytest.raises(RuntimeError):
+            with scope.acquisition.stopped():
+                raise RuntimeError
+
+
+# --- Horizontal -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reply, expected", [("2500", 2500), ("1.25E+6", 1_250_000)])
+def test_horizontal_record_length_getter(reply, expected):
+    with _scope([("HORizontal:RECOrdlength?", reply)]) as scope:
+        length = scope.horizontal.record_length
+        assert length == expected
+        assert isinstance(length, int)
+
+
+def test_horizontal_record_length_setter():
+    with _scope([("HORizontal:RECOrdlength 5000", None)]) as scope:
+        scope.horizontal.record_length = 5000
+
+
+# --- Waveform transfer: fixtures --------------------------------------------------
+
+# Captured from an MSO58B (FW 2.0.3.950): CH1, HiRes mode, points 1..8, SRIBINARY 2 bytes.
+HIRES_PREAMBLE = '2;RI;LSB;8;320.00E-12;155.000E-12;625;"s";15.6250E-6;0.0E+0;0.0E+0;"V"'
+HIRES_PAYLOAD = b"\xd6\x02p\x00p\xfc\x17\xfd\x7f\x01\xb0\x02\xa8\xfe\xcc\xfb"
+# Captured: MATH1 = Ch1*2 with SFPBINARY and DATa:WIDth 4 (NR_Pt edited from 4 to 8;
+# the captured values were all zero, so the payload is synthetic).
+MATH_PREAMBLE = '4;FP;LSB;8;160.00E-12;155.000E-12;1250;"s";1.0000;0.0E+0;0.0E+0;"V"'
+MATH_VALUES = np.array([0.5, -0.25, 1.0, 0.0, 2.5, -1.0, 0.125, 3.0], dtype="<f4")
+
+
+def _block(payload: bytes) -> bytes:
+    """Wrap ``payload`` as the IEEE 488.2 definite-length block ``CURVe?`` returns."""
+    length = str(len(payload)).encode()
+    return b"#" + str(len(length)).encode() + length + payload + b"\n"
+
+
+def _configure_pairs(source: str, encoding: str, width: int, start: int, stop: int,
+                     available: str = "CH1,MATH1,REF1") -> list[tuple]:
+    return [
+        ("DATa:SOUrce:AVAILable?", available),
+        (f"DATa:SOUrce {source}", None),
+        (f"DATa:ENCdg {encoding}", None),
+        (f"DATa:WIDth {width}", None),
+        (f"DATa:STARt {start}", None),
+        (f"DATa:STOP {stop}", None),
+    ]
+
+
+CH1_FETCH = _configure_pairs("CH1", "SRIBINARY", 2, 1, 8) + [
+    (PREAMBLE_QUERY, HIRES_PREAMBLE),
+    ("CURVe?", _block(HIRES_PAYLOAD)),
+]
+MATH1_FETCH = _configure_pairs("MATH1", "SFPBINARY", 4, 1, 8) + [
+    (PREAMBLE_QUERY, MATH_PREAMBLE),
+    ("CURVe?", _block(MATH_VALUES.tobytes())),
+]
+
+
+# --- Waveform transfer: preamble ---------------------------------------------------
+
+
+def test_preamble_from_reply():
+    p = WaveformPreamble.from_reply(HIRES_PREAMBLE)
+    assert p == WaveformPreamble(
+        byte_width=2, binary_format="RI", byte_order="LSB", num_points=8,
+        x_increment=320e-12, x_zero=155e-12, point_offset=625, x_unit="s",
+        y_multiplier=15.625e-6, y_zero=0.0, y_offset=0.0, y_unit="V",
+    )
+
+
+def test_preamble_from_reply_rejects_wrong_field_count():
+    with pytest.raises(ValueError, match="12 preamble fields"):
+        WaveformPreamble.from_reply("2;RI;LSB")
+
+
+@pytest.mark.parametrize("width, fmt, order, dtype", [
+    (1, "RI", "LSB", "i1"),
+    (2, "RI", "LSB", "<i2"),
+    (2, "RI", "MSB", ">i2"),
+    (2, "RP", "LSB", "<u2"),
+    (4, "FP", "LSB", "<f4"),
+    (8, "FP", "MSB", ">f8"),
+])
+def test_preamble_dtype(width, fmt, order, dtype):
+    p = WaveformPreamble.from_reply(f'{width};{fmt};{order};1;1;0;0;"s";1;0;0;"V"')
+    assert p.dtype == np.dtype(dtype)
+
+
+def test_preamble_dtype_rejects_unknown_format():
+    p = WaveformPreamble.from_reply('2;XX;LSB;1;1;0;0;"s";1;0;0;"V"')
+    with pytest.raises(ValueError, match="Unsupported binary format"):
+        p.dtype
+
+
+def test_preamble_scale_applies_offset_multiplier_and_zero():
+    p = WaveformPreamble.from_reply('1;RI;LSB;3;1;0;0;"s";0.5;1.0;10;"V"')
+    assert np.allclose(p.scale(np.array([10, 12, 8], dtype="i1")), [1.0, 2.0, 0.0])
+
+
+def test_preamble_time_axis_is_zero_at_point_offset():
+    p = WaveformPreamble.from_reply(HIRES_PREAMBLE)
+    t = p.time_axis(1250)
+    assert t[625] == pytest.approx(155e-12)
+    assert np.allclose(np.diff(t), 320e-12)
+
+
+# --- Waveform transfer: fetch -------------------------------------------------------
+
+
+def test_fetch_channel_slice():
+    with _scope(CH1_FETCH) as scope:
+        w = scope.waveforms.fetch("ch1", start=1, stop=8)
+    raw = np.frombuffer(HIRES_PAYLOAD, dtype="<i2")
+    assert w.source == "CH1"
+    assert (w.start, w.stop, len(w)) == (1, 8, 8)
+    assert np.array_equal(w.raw, raw)
+    assert np.allclose(w.values, raw * 15.625e-6)
+    assert w.time[0] == pytest.approx(155e-12 - 625 * 320e-12)
+    assert w.sample_rate == pytest.approx(3.125e9)
+    assert (w.x_unit, w.y_unit) == ("s", "V")
+
+
+def test_fetch_defaults_stop_to_record_length():
+    pairs = [("DATa:SOUrce:AVAILable?", "CH1"), ("HORizontal:RECOrdlength?", "8")]
+    pairs += CH1_FETCH[1:]
+    with _scope(pairs) as scope:
+        assert len(scope.waveforms.fetch("CH1")) == 8
+
+
+def test_fetch_one_byte_width():
+    payload = np.array([-3, 0, 4, 127], dtype="i1").tobytes()
+    preamble = '1;RI;LSB;4;160.00E-12;155.000E-12;1250;"s";4.0000E-3;0.0E+0;0.0E+0;"V"'
+    pairs = _configure_pairs("CH1", "SRIBINARY", 1, 1, 4) + [
+        (PREAMBLE_QUERY, preamble),
+        ("CURVe?", _block(payload)),
+    ]
+    with _scope(pairs) as scope:
+        w = scope.waveforms.fetch("CH1", stop=4, byte_width=1)
+    assert np.allclose(w.values, [-0.012, 0.0, 0.016, 0.508])
+
+
+def test_fetch_math_uses_float32():
+    with _scope(MATH1_FETCH) as scope:
+        w = scope.waveforms.fetch("MATH1", stop=8)
+    assert w.raw.dtype == np.dtype("<f4")
+    assert np.array_equal(w.values, MATH_VALUES)
+
+
+def test_fetch_ref_uses_integer_encoding():
+    pairs = _configure_pairs("REF1", "SRIBINARY", 2, 1, 8) + [
+        (PREAMBLE_QUERY, HIRES_PREAMBLE),
+        ("CURVe?", _block(HIRES_PAYLOAD)),
+    ]
+    with _scope(pairs) as scope:
+        assert scope.waveforms.fetch("REF1", stop=8).raw.dtype == np.dtype("<i2")
+
+
+def test_fetch_rejects_unavailable_source_before_selecting_it():
+    # The scope keeps the previous source when given one that is off, so CURVe?
+    # would silently return the wrong channel. Nothing past the check is sent.
+    with _scope([("DATa:SOUrce:AVAILable?", "CH1")]) as scope:
+        with pytest.raises(ValueError, match="CH2 is not available"):
+            scope.waveforms.fetch("CH2")
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    ({"byte_width": 3}, "byte_width"),
+    ({"start": 9, "stop": 8}, "after stop"),
+])
+def test_fetch_rejects_bad_arguments(kwargs, message):
+    with _scope([("DATa:SOUrce:AVAILable?", "CH1")]) as scope:
+        with pytest.raises(ValueError, match=message):
+            scope.waveforms.fetch("CH1", **{"stop": 8, **kwargs})
+
+
+@pytest.mark.parametrize("reply, expected", [("CH1", ["CH1"]), ("CH1,MATH1", ["CH1", "MATH1"])])
+def test_data_source_available_is_a_list(reply, expected):
+    with _scope([("DATa:SOUrce:AVAILable?", reply)]) as scope:
+        assert scope.waveforms.data_source_available == expected
+
+
+def test_wfm_units_strip_quotes():
+    with _scope([("WFMOutpre:XUNit?", '"s"'), ("WFMOutpre:YUNit?", '"V"')]) as scope:
+        assert scope.waveforms.wfm_x_unit == "s"
+        assert scope.waveforms.wfm_y_unit == "V"
+
+
+def test_wfm_point_format_is_a_string():
+    with _scope([("WFMOutpre:PT_Fmt?", "Y")]) as scope:
+        assert scope.waveforms.wfm_point_format == "Y"
+
+
+# --- Waveform transfer: failures and session recovery -------------------------------
+
+
+def _read_curve_with(reply: bytes, recovery: list[tuple]) -> TektronixBaseScope:
+    """Run read_curve against ``reply`` and return the scope for inspection."""
+    preamble = WaveformPreamble.from_reply(HIRES_PREAMBLE)
+    with _scope([("CURVe?", reply)] + recovery) as scope:
+        with pytest.raises(ValueError):
+            scope.waveforms.read_curve(preamble)
+    return scope
+
+
+def test_read_curve_rejects_stale_text_and_resyncs():
+    scope = _read_curve_with(b"1\n", [("*OPC?", "1")])
+    assert scope.adapter.connection.clear.called
+
+
+def test_read_curve_rejects_short_block_and_resyncs():
+    scope = _read_curve_with(b"#216" + HIRES_PAYLOAD[:4], [("*OPC?", "1")])
+    assert scope.adapter.connection.clear.called
+
+
+def test_read_curve_rejects_missing_terminator_and_resyncs():
+    scope = _read_curve_with(b"#216" + HIRES_PAYLOAD + b"X", [("*OPC?", "1")])
+    assert scope.adapter.connection.clear.called
+
+
+def test_read_curve_rejects_block_that_disagrees_with_preamble():
+    # A complete block was read, so the session is in sync and is not cleared.
+    scope = _read_curve_with(_block(HIRES_PAYLOAD[:8]), [])
+    assert not scope.adapter.connection.clear.called
+
+
+def test_resync_tolerates_the_lost_reply(monkeypatch):
+    with _scope([]) as scope:
+        def lost_reply(command):
+            raise VisaIOError(visa_constants.StatusCode.error_timeout)
+
+        monkeypatch.setattr(scope, "ask", lost_reply)
+        scope.resync()
+        assert scope.adapter.connection.clear.called
+
+
+def _visa_connection(termchar_enabled: int) -> MagicMock:
+    connection = MagicMock(spec=MessageBasedResource)
+    connection.get_visa_attribute.return_value = termchar_enabled
+    return connection
+
+
+def test_binary_transfer_disables_and_restores_termchar():
+    with _scope([]) as scope:
+        connection = _visa_connection(visa_constants.VI_TRUE)
+        scope.adapter.connection = connection
+        with scope.binary_transfer():
+            connection.set_visa_attribute.assert_called_once_with(
+                visa_constants.VI_ATTR_TERMCHAR_EN, visa_constants.VI_FALSE)
+        connection.set_visa_attribute.assert_called_with(
+            visa_constants.VI_ATTR_TERMCHAR_EN, visa_constants.VI_TRUE)
+
+
+def test_binary_transfer_restores_termchar_when_the_read_fails():
+    with _scope([]) as scope:
+        connection = _visa_connection(visa_constants.VI_TRUE)
+        scope.adapter.connection = connection
+        with pytest.raises(RuntimeError):
+            with scope.binary_transfer():
+                raise RuntimeError
+        connection.set_visa_attribute.assert_called_with(
+            visa_constants.VI_ATTR_TERMCHAR_EN, visa_constants.VI_TRUE)
+
+
+def test_binary_transfer_ignores_non_visa_connections():
+    with _scope([]) as scope:
+        with scope.binary_transfer():
+            pass
+        assert not scope.adapter.connection.set_visa_attribute.called
+
+
+# --- Scope: multi-source capture ------------------------------------------------------
+
+
+def test_get_waveforms_reads_all_sources_from_one_stopped_acquisition():
+    pairs = STOP_WHEN_RUNNING + CH1_FETCH + MATH1_FETCH + [("ACQuire:STATE RUN", None)]
+    with _scope(pairs) as scope:
+        waves = scope.get_waveforms(["CH1", "math1"], stop=8)
+    assert list(waves) == ["CH1", "MATH1"]
+    assert np.array_equal(waves["MATH1"].values, MATH_VALUES)
+    assert len(waves["CH1"]) == 8
+
+
+def test_get_waveforms_restarts_acquisition_when_a_source_fails():
+    pairs = STOP_WHEN_RUNNING + [("DATa:SOUrce:AVAILable?", "CH1"), ("ACQuire:STATE RUN", None)]
+    with _scope(pairs) as scope:
+        with pytest.raises(ValueError):
+            scope.get_waveforms(["CH2"], stop=8)

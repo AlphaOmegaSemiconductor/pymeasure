@@ -21,454 +21,451 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 #
+"""Waveform transfer (``DATa``, ``WFMOutpre`` and ``CURVe?``) for 4/5/6 Series MSOs."""
+
 import logging
+from dataclasses import dataclass, field
+
 import numpy as np
-from typing import Union, Tuple, Dict, Any
+
+from pymeasure.instruments import Instrument, sub_system
+from pymeasure.instruments.validators import strict_discrete_set, strict_range
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
-from pymeasure.instruments import Instrument, sub_system
-from pymeasure.instruments.validators import strict_range, strict_discrete_set
+# Every preamble field needed to decode and scale a record, in one round trip. The
+# field order here is the order WaveformPreamble.from_reply parses.
+PREAMBLE_QUERY = (
+    "WFMOutpre:BYT_Nr?;BN_Fmt?;BYT_Or?;NR_Pt?;"
+    "XINcr?;XZEro?;PT_Off?;XUNit?;"
+    "YMUlt?;YZEro?;YOFf?;YUNit?"
+)
+
+# WFMOutpre:BN_Fmt -> numpy kind: signed integer, unsigned integer, floating point.
+_NUMPY_KIND = {"RI": "i", "RP": "u", "FP": "f"}
+
+# Sources the scope only sends as floating point. With an integer encoding, CURVe?
+# raises error 221 ("Encoding for this source must be ASCII or a binary floating
+# point encoding") and sends nothing. A REF recalled from an analog channel is the
+# opposite: it rejects floating point (error 221, "Data width for this source must
+# be 1 or 2"), so REF transfers as integer like a channel. Both verified on an
+# MSO58B (FW 2.0.3.950). The WFMOutpre:BN_Fmt? reply cannot be used to choose:
+# set to a mismatched encoding, it depends on which source was configured before.
+_FLOAT_SOURCE_PREFIXES = ("MATH",)
+_FLOAT_WIDTH = 4  # float32. With no width set, the scope may pick 8 (float64).
+
+
+@dataclass(frozen=True)
+class WaveformPreamble:
+    """Format and scaling of the record that ``CURVe?`` will send (``WFMOutpre``).
+
+    Read it *after* configuring the source, range and encoding: the preamble
+    describes the next transfer, not the acquisition in general.
+    """
+
+    byte_width: int
+    binary_format: str
+    byte_order: str
+    num_points: int
+    x_increment: float
+    x_zero: float
+    point_offset: int
+    x_unit: str
+    y_multiplier: float
+    y_zero: float
+    y_offset: float
+    y_unit: str
+
+    @classmethod
+    def from_reply(cls, reply: str) -> "WaveformPreamble":
+        """Parse the reply to :data:`PREAMBLE_QUERY`.
+
+        Args:
+            reply: Semicolon-separated values, e.g.
+                ``'2;RI;LSB;2500;160.00E-12;155.000E-12;1250;"s";15.6250E-6;0.0E+0;0.0E+0;"V"'``.
+
+        Raises:
+            ValueError: If the reply does not have the expected twelve fields.
+        """
+        fields = reply.strip().split(";")
+        if len(fields) != 12:
+            raise ValueError(f"Expected 12 preamble fields, got {len(fields)}: {reply!r}")
+        return cls(
+            byte_width=int(fields[0]),
+            binary_format=fields[1],
+            byte_order=fields[2],
+            num_points=int(fields[3]),
+            x_increment=float(fields[4]),
+            x_zero=float(fields[5]),
+            point_offset=int(fields[6]),
+            x_unit=fields[7].strip('"'),
+            y_multiplier=float(fields[8]),
+            y_zero=float(fields[9]),
+            y_offset=float(fields[10]),
+            y_unit=fields[11].strip('"'),
+        )
+
+    @property
+    def dtype(self) -> np.dtype:
+        """The numpy dtype of one transferred point.
+
+        Raises:
+            ValueError: If the binary format is not one of ``RI``, ``RP`` or ``FP``.
+        """
+        kind = _NUMPY_KIND.get(self.binary_format)
+        if kind is None:
+            raise ValueError(f"Unsupported binary format {self.binary_format!r}")
+        order = "<" if self.byte_order == "LSB" else ">"
+        return np.dtype(f"{order}{kind}{self.byte_width}")
+
+    def scale(self, raw: np.ndarray) -> np.ndarray:
+        """Convert raw digitizer values to vertical units: ``(raw - YOFf) * YMUlt + YZEro``."""
+        return (raw.astype(np.float64) - self.y_offset) * self.y_multiplier + self.y_zero
+
+    def time_axis(self, num_points: int) -> np.ndarray:
+        """Time of each point relative to the trigger: ``XZEro + XINcr * (i - PT_Off)``.
+
+        ``PT_Off`` and ``XZEro`` describe the transferred slice, so a partial record
+        (``DATa:STARt > 1``) lands at the same times as that slice of the full record.
+        """
+        return self.x_zero + self.x_increment * (np.arange(num_points) - self.point_offset)
+
+
+@dataclass(frozen=True, eq=False)
+class Waveform:
+    """One transferred record, scaled to physical units.
+
+    Attributes:
+        source: The source it was read from, e.g. ``"CH1"``.
+        time: Time of each point in :attr:`x_unit`, 0 at the trigger.
+        values: Each point in :attr:`y_unit` (volts for a voltage channel).
+        raw: The unscaled values as sent by the scope.
+        preamble: The ``WFMOutpre`` settings that describe this record.
+        start: First record point transferred, 1-based.
+    """
+
+    source: str
+    time: np.ndarray = field(repr=False)
+    values: np.ndarray = field(repr=False)
+    raw: np.ndarray = field(repr=False)
+    preamble: WaveformPreamble = field(repr=False)
+    start: int
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    @property
+    def stop(self) -> int:
+        """Last record point transferred, 1-based."""
+        return self.start + len(self) - 1
+
+    @property
+    def sample_rate(self) -> float:
+        """Sample rate in points per :attr:`x_unit` (1 / ``XINcr``)."""
+        return 1.0 / self.preamble.x_increment
+
+    @property
+    def x_unit(self) -> str:
+        """Horizontal unit, normally ``"s"``."""
+        return self.preamble.x_unit
+
+    @property
+    def y_unit(self) -> str:
+        """Vertical unit, e.g. ``"V"`` or ``"A"``."""
+        return self.preamble.y_unit
 
 
 class WaveformTransfer(sub_system.CommandGroupSubSystem):
-    """
-    Represents the waveform transfer system of the oscilloscope.
-    
-    Use the commands in the Waveform Transfer Command Group to transfer waveform
-    data points from the instrument. Waveform data points are a collection of values
-    that define a waveform. Before transferring waveform data, you must specify the
-    data format, record length, and waveform source.
-    
-    Data formats supported:
-    - ASCII: Human-readable but slow
-    - RIBinary: Signed integer, MSB first
-    - SRIBinary: Signed integer, LSB first
-    - RFBinary: Floating point, MSB first
-    - SRFBinary: Floating point, LSB first
+    """The waveform transfer command group (``DATa``, ``WFMOutpre`` and ``CURVe?``).
+
+    :meth:`fetch` reads one source and returns a scaled :class:`Waveform`. To read
+    several sources from the same acquisition, use
+    :meth:`~pymeasure.instruments.tektronix.mso.TektronixBaseScope.get_waveforms`.
+
+    Analog channels and REF waveforms recalled from them transfer as signed
+    integers (1 or 2 bytes per point). In Sample acquisition mode the digitizer is
+    8-bit, so 2-byte transfers carry the same information padded to 16 bits. In
+    HiRes or Average mode the 2-byte transfer carries the extra resolution. MATH
+    sources transfer as 32-bit floats. A REF recalled from a MATH waveform has not
+    been tested.
     """
 
-    # Data format settings
     data_encoding = Instrument.control(
         'DATa:ENCdg?', 'DATa:ENCdg %s',
-        """Sets or queries the format for waveform data transfer.
-        
-        Conditions:
-        - ASCii: ASCII format (slow but human-readable)
-        - RIBinary: Signed integer data, most significant byte first
-        - SRIBinary: Signed integer data, least significant byte first (PC-friendly)
-        - RFBinary: Floating point data, most significant byte first
-        - SRFBinary: Floating point data, least significant byte first (PC-friendly)
-        
-        Command syntax: DATa:ENCdg {ASCii|RIBinary|SRIBinary|RFBinary|SRFBinary}
+        """Control the waveform transfer encoding.
+
+        ``SRIBINARY``/``RIBINARY``: signed integer, LSB/MSB first.
+        ``SRPBINARY``/``RPBINARY``: unsigned integer, LSB/MSB first.
+        ``SFPBINARY``/``FPBINARY``: floating point, LSB/MSB first (required for MATH).
+        ``ASCII``: comma-separated text.
+
+        ``FASTEST`` is listed in some programmer manuals, but FW 2.0.3.950 rejects it.
         """,
         validator=strict_discrete_set,
-        values=["ASCII", "ASC", "RIBINARY", "RIB", "SRIBINARY", "SRI", 
-                "RFBINARY", "RFB", "SRFBINARY", "SRF"]
+        values=["ASCII", "ASCI",
+                "RIBINARY", "RIB", "RPBINARY", "RPB", "FPBINARY", "FPB",
+                "SRIBINARY", "SRI", "SRPBINARY", "SRP", "SFPBINARY", "SFP"],
+        cast=str,
     )
 
     data_source = Instrument.control(
         'DATa:SOUrce?', 'DATa:SOUrce %s',
-        """Sets or queries the source for waveform data transfer.
-        
-        Specifies which waveform to transfer.
-        Examples: CH1, CH2, MATH1, REF1, etc.
-        Multiple sources can be specified separated by commas.
-        """
+        """Control the source of the next transfer, e.g. ``CH1``, ``MATH1``, ``REF1``.
+
+        The scope rejects a source that is not displayed (error 141) and keeps the
+        previous one, so check :attr:`data_source_available` first. :meth:`fetch`
+        does this for you.
+        """,
+        cast=str,
+    )
+
+    data_source_available = Instrument.measurement(
+        'DATa:SOUrce:AVAILable?',
+        """Get the sources that can be transferred now, as a list (e.g. ``['CH1', 'MATH1']``).""",
+        cast=str,
+        get_process=lambda v: v if isinstance(v, list) else [v],
     )
 
     data_start = Instrument.control(
         'DATa:STARt?', 'DATa:STARt %d',
-        """Sets or queries the starting data point for waveform transfer.
-        
-        Specifies the first data point to transfer.
-        Range: 1 to record length
-        """,
+        """Control the first record point to transfer, 1-based.""",
         validator=strict_range,
-        values=(1, 2147483647)
+        values=(1, 2147483647),
+        get_process=int,
     )
 
     data_stop = Instrument.control(
         'DATa:STOP?', 'DATa:STOP %d',
-        """Sets or queries the ending data point for waveform transfer.
-        
-        Specifies the last data point to transfer.
-        Range: 1 to record length
+        """Control the last record point to transfer, 1-based.
+
+        Values past the end of the record are accepted; the transfer then ends at
+        the last point (see ``WFMOutpre:NR_Pt?``).
         """,
         validator=strict_range,
-        values=(1, 2147483647)
+        values=(1, 2147483647),
+        get_process=int,
     )
 
     data_width = Instrument.control(
-        'WFMOutpre:BYT_Nr?', 'WFMOutpre:BYT_Nr %d',
-        """Sets or queries the data width for waveform transfer.
-        
-        Specifies the number of bytes per data point.
-        Values: {1|2|4|8}
-        1: 8-bit signed integer
-        2: 16-bit signed integer
-        4: 32-bit signed integer or floating point
-        8: 64-bit floating point
+        'DATa:WIDth?', 'DATa:WIDth %d',
+        """Control the bytes per point: 1 or 2 for integer encodings, 4 or 8 for float.
+
+        Set it after :attr:`data_source` and :attr:`data_encoding`.
         """,
         validator=strict_discrete_set,
-        values=[1, 2, 4, 8]
+        values=[1, 2, 4, 8],
+        get_process=int,
     )
 
-    # Waveform preamble information
-    def get_waveform_preamble(self) -> Dict[str, Any]:
-        """
-        Gets the waveform formatting data.
-        
-        Returns:
-            Dictionary containing waveform preamble information including:
-            - byte_num: Number of bytes per data point
-            - bit_num: Number of bits per data point
-            - encoding: Data encoding format
-            - bin_format: Binary format
-            - byte_order: Byte order (MSB or LSB first)
-            - num_points: Number of points in waveform
-            - point_format: Format of each point (Y or ENV)
-            - x_incr: Horizontal increment between points
-            - x_zero: Time of first point
-            - x_offset: Horizontal offset
-            - y_mult: Vertical scale factor
-            - y_zero: Vertical offset factor
-            - y_offset: Vertical position
-            - x_unit: Horizontal units
-            - y_unit: Vertical units
-        """
-        preamble_str = self.parent.ask('WFMOutpre?')
-        # Parse the preamble string - format is semicolon delimited
-        values = preamble_str.split(';')
-        
-        preamble = {}
-        preamble['byte_num'] = self.wfm_byte_num
-        preamble['bit_num'] = self.wfm_bit_num
-        preamble['encoding'] = self.wfm_encoding
-        preamble['bin_format'] = self.wfm_binary_format
-        preamble['byte_order'] = self.wfm_byte_order
-        preamble['num_points'] = self.wfm_num_points
-        preamble['point_format'] = self.wfm_point_format
-        preamble['x_incr'] = self.wfm_x_increment
-        preamble['x_zero'] = self.wfm_x_zero
-        preamble['pt_offset'] = self.wfm_point_offset
-        preamble['y_mult'] = self.wfm_y_multiplier
-        preamble['y_zero'] = self.wfm_y_zero
-        preamble['y_offset'] = self.wfm_y_offset
-        preamble['x_unit'] = self.wfm_x_unit
-        preamble['y_unit'] = self.wfm_y_unit
-        
-        return preamble
-
-    # Individual preamble queries
+    # Individual preamble queries, for inspection. read_preamble() gets them all at once.
     wfm_byte_num = Instrument.measurement(
         'WFMOutpre:BYT_Nr?',
-        """Returns the number of bytes per waveform point.
-        
-        Indicates how many bytes represent each data point in the waveform.
-        """,
-        cast=int
+        """Get the number of bytes per point of the next transfer.""",
+        cast=int,
     )
 
     wfm_bit_num = Instrument.measurement(
         'WFMOutpre:BIT_Nr?',
-        """Returns the number of bits per waveform point.
-        
-        Returns the number of bits per waveform point that outgoing waveforms contain.
-        """,
-        cast=int
+        """Get the number of bits per point of the next transfer.""",
+        cast=int,
     )
 
     wfm_encoding = Instrument.measurement(
         'WFMOutpre:ENCdg?',
-        """Returns the type of encoding for outgoing waveforms.
-        
-        Returns: ASCii, BINary, etc.
-        """,
-        cast=str
+        """Get the encoding of the next transfer (``BINARY`` or ``ASCII``).""",
+        cast=str,
     )
 
     wfm_binary_format = Instrument.measurement(
         'WFMOutpre:BN_Fmt?',
-        """Returns the format of binary data for the waveform.
-        
-        Returns: RI (signed integer) or RP (positive integer) or FP (floating point)
-        """,
-        cast=str
+        """Get the binary number format: ``RI`` (signed), ``RP`` (unsigned) or ``FP`` (float).""",
+        cast=str,
     )
 
     wfm_byte_order = Instrument.measurement(
         'WFMOutpre:BYT_Or?',
-        """Returns the byte order of waveform points.
-        
-        Returns: MSB (most significant byte first) or LSB (least significant byte first)
-        """,
-        cast=str
+        """Get the byte order of the next transfer (``LSB`` or ``MSB`` first).""",
+        cast=str,
     )
 
     wfm_num_points = Instrument.measurement(
         'WFMOutpre:NR_Pt?',
-        """Returns the number of points in the waveform.
-        
-        Returns the number of points for the waveform transmitted in response to a
-        CURVe? query.
-        """,
-        cast=int
+        """Get the number of points the next ``CURVe?`` will send.""",
+        cast=int,
     )
 
     wfm_point_format = Instrument.measurement(
         'WFMOutpre:PT_Fmt?',
-        """Returns the point format for the waveform.
-        
-        Returns: Y (normal waveform) or ENV (envelope waveform with min/max pairs)
-        """,
-        cast=float,
+        """Get the point format: ``Y`` (normal) or ``ENV`` (envelope min/max pairs).""",
+        cast=str,
     )
 
     wfm_x_increment = Instrument.measurement(
         'WFMOutpre:XINcr?',
-        """Returns the horizontal sampling interval.
-        
-        Returns the horizontal interval between data points in seconds.
-        """,
-        cast=float,
+        """Get the time between points, in :attr:`wfm_x_unit`.""",
     )
 
     wfm_x_zero = Instrument.measurement(
         'WFMOutpre:XZEro?',
-        """Returns the time of the first waveform point.
-        
-        Returns the time coordinate of the first point in the waveform, relative to
-        the trigger.
-        """,
-        cast=float,
+        """Get the horizontal zero, used with :attr:`wfm_point_offset` to place the trigger.""",
     )
 
     wfm_point_offset = Instrument.measurement(
         'WFMOutpre:PT_Off?',
-        """Returns the trigger point within the waveform record.
-        
-        Returns the data point number that corresponds to the trigger point.
-        """,
+        """Get the trigger point offset, in points, within the transferred slice.""",
         cast=int,
     )
 
     wfm_y_multiplier = Instrument.measurement(
         'WFMOutpre:YMUlt?',
-        """Returns the vertical scale factor.
-        
-        Returns the vertical scale factor per digitizing level of the waveform.
-        """,
-        cast=float,
+        """Get the vertical scale factor, in :attr:`wfm_y_unit` per digitizer level.""",
     )
 
     wfm_y_zero = Instrument.measurement(
         'WFMOutpre:YZEro?',
-        """Returns the vertical offset factor.
-        
-        Returns the vertical offset of the waveform in vertical units.
-        """,
-        cast=float,
+        """Get the vertical offset, in :attr:`wfm_y_unit`.""",
     )
 
     wfm_y_offset = Instrument.measurement(
         'WFMOutpre:YOFf?',
-        """Returns the vertical position.
-        
-        Returns the vertical position of the waveform in digitizing levels.
-        """,
-        cast=float,
+        """Get the vertical position, in digitizer levels.""",
     )
 
     wfm_x_unit = Instrument.measurement(
         'WFMOutpre:XUNit?',
-        """Returns the horizontal units.
-        
-        Returns the horizontal units of the waveform (typically "s" for seconds).
-        """,
+        """Get the horizontal unit, normally ``s``.""",
         cast=str,
+        get_process=lambda v: v.strip('"'),
     )
 
     wfm_y_unit = Instrument.measurement(
         'WFMOutpre:YUNit?',
-        """Returns the vertical units.
-        
-        Returns the vertical units of the waveform (e.g., "V" for volts).
-        """,
+        """Get the vertical unit, e.g. ``V``.""",
         cast=str,
+        get_process=lambda v: v.strip('"'),
     )
 
-    # Waveform data transfer
-    def get_curve_data(self) -> Union[np.ndarray, bytes]:
+    def configure(
+        self, source: str, start: int = 1, stop: int | None = None, byte_width: int = 2
+    ) -> None:
+        """Select the source, point range and encoding for the next transfer.
+
+        Args:
+            source: ``"CH1"``..``"CH8"``, ``"MATH1"``, ``"REF1"``, ... Case-insensitive.
+            start: First record point, 1-based.
+            stop: Last record point, inclusive. Defaults to the whole record
+                (:attr:`Horizontal.record_length`).
+            byte_width: 1 or 2 bytes per point for channels and REF waveforms.
+                Ignored for MATH sources, which transfer as 32-bit floats.
+
+        Raises:
+            ValueError: If the source is not available (not displayed), the range is
+                empty, or ``byte_width`` is not 1 or 2.
         """
-        Transfers waveform data from the instrument.
-        
-        Returns:
-            Waveform data as numpy array (if numeric) or bytes (if raw binary)
-        """
-        encoding = self.data_encoding
-        
-        if encoding.upper().startswith('ASC'):
-            # ASCII data
-            data_str = self.parent.ask('CURVe?')
-            values = [float(x) for x in data_str.split(',')]
-            return np.array(values)
+        source = source.upper()
+        available = self.data_source_available
+        if source not in available:
+            raise ValueError(
+                f"{source} is not available for transfer; available: {', '.join(available)}. "
+                "Turn the source on before transferring it."
+            )
+        if byte_width not in (1, 2):
+            raise ValueError(f"byte_width must be 1 or 2, got {byte_width}")
+        if stop is None:
+            stop = self.parent.horizontal.record_length
+        if start > stop:
+            raise ValueError(f"start ({start}) is after stop ({stop})")
+
+        self.data_source = source
+        if source.startswith(_FLOAT_SOURCE_PREFIXES):
+            self.data_encoding = "SFPBINARY"
+            self.data_width = _FLOAT_WIDTH
         else:
-            # Binary data
-            self.parent.write('CURVe?')
-            # Read binary block - format is #NXXXXXXXXDATA where N is number of digits
-            # in XXXXXXXX which specifies the number of bytes
-            header = self.parent.read(2)  # Read #N
-            if not header.startswith('#'):
-                raise ValueError(f"Invalid binary block header: {header}")
-            
-            num_digits = int(header[1])
-            num_bytes = int(self.parent.read(num_digits))
-            data_bytes = self.parent.read_bytes(num_bytes)
-            
-            # Convert based on format
-            byte_width = self.wfm_byte_num
-            byte_order = self.wfm_byte_order
-            
-            if byte_order.upper() == 'MSB':
-                endian = '>'  # Big endian
-            else:
-                endian = '<'  # Little endian
-            
-            if byte_width == 1:
-                dtype = f'{endian}i1'
-            elif byte_width == 2:
-                dtype = f'{endian}i2'
-            elif byte_width == 4:
-                if 'FP' in self.wfm_binary_format:
-                    dtype = f'{endian}f4'
-                else:
-                    dtype = f'{endian}i4'
-            elif byte_width == 8:
-                dtype = f'{endian}f8'
-            else:
-                raise ValueError(f"Unsupported byte width: {byte_width}")
-            
-            data = np.frombuffer(data_bytes, dtype=dtype)
-            return data
+            self.data_encoding = "SRIBINARY"
+            self.data_width = byte_width
+        self.data_start = start
+        self.data_stop = stop
 
-    def get_scaled_waveform(self, source: str = None) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Gets scaled waveform data with time axis.
-        
+    def read_preamble(self) -> WaveformPreamble:
+        """Read the preamble of the next transfer in a single query."""
+        return WaveformPreamble.from_reply(self.ask(PREAMBLE_QUERY))
+
+    def read_curve(self, preamble: WaveformPreamble) -> np.ndarray:
+        """Send ``CURVe?`` and decode the binary block it returns.
+
+        Use the preamble read after the last :meth:`configure`. The VISA
+        termination character is disabled for the read (binary data contains
+        ``0x0A`` bytes). If the read fails partway, the session is resynchronised
+        before the exception propagates, so the next text query does not read
+        leftover binary.
+
         Args:
-            source: Waveform source (e.g., "CH1"). If None, uses current data source.
-        
+            preamble: Describes the format of the record about to be sent.
+
         Returns:
-            Tuple of (time_array, voltage_array)
-        """
-        if source:
-            self.data_source = source
-        
-        # Get preamble for scaling information
-        preamble = self.get_waveform_preamble()
-        
-        # Get raw curve data
-        raw_data = self.get_curve_data()
-        
-        # Scale the data
-        y_mult = preamble['y_mult']
-        y_zero = preamble['y_zero']
-        y_offset = preamble['y_offset']
-        
-        voltage = (raw_data - y_offset) * y_mult + y_zero
-        
-        # Create time axis
-        x_incr = preamble['x_incr']
-        x_zero = preamble['x_zero']
-        pt_offset = preamble['pt_offset']
-        
-        num_points = len(voltage)
-        time = np.arange(num_points) * x_incr + x_zero
-        
-        return time, voltage
+            The raw values, in the dtype given by ``preamble.dtype``.
 
-    def setup_fast_transfer(self):
+        Raises:
+            ValueError: If the reply is not a definite-length block, or its size does
+                not match the preamble.
         """
-        Configures settings for fastest waveform transfer.
-        
-        Sets binary format with appropriate byte order for the host system.
-        """
-        import sys
-        
-        # Use signed integer binary format
-        if sys.byteorder == 'little':
-            self.data_encoding = 'SRIBINARY'  # LSB first for PCs
-        else:
-            self.data_encoding = 'RIBINARY'   # MSB first
-        
-        # Use 2-byte data for good balance of speed and resolution
-        self.data_width = 2
+        try:
+            with self.parent.binary_transfer():
+                self.write("CURVe?")
+                payload = self._read_block()
+        except BaseException:  # includes KeyboardInterrupt during a long transfer
+            self.parent.resync()
+            raise
+        expected = preamble.num_points * preamble.byte_width
+        if len(payload) != expected:
+            raise ValueError(
+                f"CURVe? sent {len(payload)} bytes; the preamble describes {expected} "
+                f"({preamble.num_points} points x {preamble.byte_width} bytes)"
+            )
+        return np.frombuffer(payload, dtype=preamble.dtype)
 
-    def setup_ascii_transfer(self):
-        """
-        Configures settings for ASCII waveform transfer.
-        
-        Slower but human-readable and platform-independent.
-        """
-        self.data_encoding = 'ASCII'
+    def _read_block(self) -> bytes:
+        """Read one IEEE 488.2 definite-length block ``#<n><length><payload>\\n``."""
+        header = self.read_bytes(2)
+        if header[:1] != b"#":
+            raise ValueError(f"Expected a binary block header, got {header!r}")
+        num_bytes = int(self.read_bytes(int(header[1:2])))
+        payload = self.read_bytes(num_bytes)
+        if len(payload) != num_bytes:
+            raise ValueError(f"Block declared {num_bytes} bytes, received {len(payload)}")
+        terminator = self.read_bytes(1)
+        if terminator != b"\n":
+            raise ValueError(f"Expected a newline after the block, got {terminator!r}")
+        return payload
 
-    def save_waveform_csv(self, filename: str, source: str = None):
-        """
-        Saves waveform data to a CSV file.
-        
+    def fetch(
+        self, source: str = "CH1", start: int = 1, stop: int | None = None, byte_width: int = 2
+    ) -> Waveform:
+        """Transfer one source and return it scaled to physical units.
+
+        Does not stop acquisition. While the scope runs, consecutive fetches come
+        from different triggers; use
+        :meth:`~pymeasure.instruments.tektronix.mso.TektronixBaseScope.get_waveforms`
+        to read several sources from one acquisition.
+
         Args:
-            filename: Path to save the CSV file
-            source: Waveform source (e.g., "CH1")
-        """
-        import csv
-        
-        time, voltage = self.get_scaled_waveform(source)
-        
-        with open(filename, 'w', newline='') as csvfile:
-            writer = csv.writer(csvfile)
-            writer.writerow(['Time (s)', f'Voltage ({self.wfm_y_unit})'])
-            for t, v in zip(time, voltage):
-                writer.writerow([t, v])
-        
-        logger.info(f"Waveform saved to {filename}")
+            source: ``"CH1"``..``"CH8"``, ``"MATH1"``, ``"REF1"``, ... Case-insensitive.
+            start: First record point, 1-based.
+            stop: Last record point, inclusive. Defaults to the whole record.
+            byte_width: 1 or 2 bytes per point for channels and REF waveforms.
 
-    def get_multiple_waveforms(self, sources: list) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
-        """
-        Gets scaled waveform data for multiple sources.
-        
-        Args:
-            sources: List of waveform sources (e.g., ["CH1", "CH2", "MATH1"])
-        
         Returns:
-            Dictionary with source as key and (time, voltage) tuple as value
+            The record, with a time axis that is 0 at the trigger.
         """
-        waveforms = {}
-        for source in sources:
-            time, voltage = self.get_scaled_waveform(source)
-            waveforms[source] = (time, voltage)
-        return waveforms
-
-    # Utility methods for common operations
-    def get_waveform_statistics(self, source: str = None) -> Dict[str, float]:
-        """
-        Calculates basic statistics for a waveform.
-        
-        Args:
-            source: Waveform source (e.g., "CH1")
-        
-        Returns:
-            Dictionary with min, max, mean, std, peak-to-peak values
-        """
-        time, voltage = self.get_scaled_waveform(source)
-        
-        stats = {
-            'min': float(np.min(voltage)),
-            'max': float(np.max(voltage)),
-            'mean': float(np.mean(voltage)),
-            'std': float(np.std(voltage)),
-            'peak_to_peak': float(np.max(voltage) - np.min(voltage)),
-            'rms': float(np.sqrt(np.mean(voltage**2)))
-        }
-        return stats
+        self.configure(source, start, stop, byte_width)
+        preamble = self.read_preamble()
+        raw = self.read_curve(preamble)
+        return Waveform(
+            source=source.upper(),
+            time=preamble.time_axis(len(raw)),
+            values=preamble.scale(raw),
+            raw=raw,
+            preamble=preamble,
+            start=start,
+        )

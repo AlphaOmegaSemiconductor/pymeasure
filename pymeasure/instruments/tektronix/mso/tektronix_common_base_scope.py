@@ -26,7 +26,12 @@ import logging
 import pathlib
 import re
 import time
-from typing import Callable
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+
+from pyvisa import constants as visa_constants
+from pyvisa.errors import VisaIOError
+from pyvisa.resources import MessageBasedResource
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -45,7 +50,7 @@ from .tektronix_common_base_math import Math
 from .tektronix_common_base_measurement import Measurement
 from .tektronix_common_base_save import Save
 from .tektronix_common_base_trigger import Trigger
-from .tektronix_common_base_waveform_transfer import WaveformTransfer
+from .tektronix_common_base_waveform_transfer import Waveform, WaveformTransfer
 
 
 MFG = "Tektronix"
@@ -117,6 +122,70 @@ class TektronixBaseScope(IEEE4882Mixin, Instrument):
     def normal_mode(self):
         '''Alias and easier access to set Normal mode'''
         self.trigger.a_mode = 'NORMAL'
+
+    def get_waveforms(
+        self,
+        sources: Sequence[str],
+        start: int = 1,
+        stop: int | None = None,
+        byte_width: int = 2,
+    ) -> dict[str, Waveform]:
+        """Read several sources from one acquisition.
+
+        Stops acquisition, transfers each source from the stopped record, then puts
+        the scope back in the run state it was in. Reading while the scope runs
+        would give each source a different trigger.
+
+        Args:
+            sources: e.g. ``["CH1", "CH2", "MATH1"]``. Each must be displayed.
+            start: First record point, 1-based.
+            stop: Last record point, inclusive. Defaults to the whole record.
+            byte_width: 1 or 2 bytes per point for analog channels.
+
+        Returns:
+            Waveforms keyed by upper-case source name, in the order given.
+        """
+        with self.acquisition.stopped():
+            return {
+                source.upper(): self.waveforms.fetch(source, start, stop, byte_width)
+                for source in sources
+            }
+
+    @contextmanager
+    def binary_transfer(self) -> Iterator[None]:
+        """Disable the VISA termination character for the duration of a binary read.
+
+        With a read termination set, VISA ends a read at the first ``0x0A`` byte,
+        which binary waveform and image data contain. A 16-bit HiRes ``CURVe?`` then
+        times out mid-block. Restores the previous setting on exit. Has no effect on
+        connections that are not VISA message-based resources.
+        """
+        connection = self.adapter.connection
+        if not isinstance(connection, MessageBasedResource):
+            yield
+            return
+        enabled = connection.get_visa_attribute(visa_constants.VI_ATTR_TERMCHAR_EN)
+        connection.set_visa_attribute(visa_constants.VI_ATTR_TERMCHAR_EN, visa_constants.VI_FALSE)
+        try:
+            yield
+        finally:
+            connection.set_visa_attribute(visa_constants.VI_ATTR_TERMCHAR_EN, enabled)
+
+    def resync(self) -> None:
+        """Clear the session after an aborted transfer, so text queries work again.
+
+        A transfer that fails after ``CURVe?`` leaves the rest of the record in the
+        scope's output buffer, and the next text query would read binary. This
+        sends a device clear and then a throwaway ``*OPC?``. On an MSO58B
+        (FW 2.0.3.950), the first reply after a device clear is consistently lost
+        and the throwaway query times out. That timeout is tolerated, and the queries
+        after it are answered normally. Expect one VISA timeout per resync.
+        """
+        self.adapter.connection.clear()
+        try:
+            self.ask("*OPC?")
+        except VisaIOError:
+            pass
 
     def _setup_screenshot_dir(self, 
                             dir_path: str = "C:/temp", 

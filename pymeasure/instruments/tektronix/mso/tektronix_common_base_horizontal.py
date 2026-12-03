@@ -342,6 +342,19 @@ class Horizontal(sub_system.CommandGroupSubSystem):
         """
     )
 
+    record_length = Instrument.control(
+        'HORizontal:RECOrdlength?', 'HORizontal:RECOrdlength %d',
+        """Sets or queries the record length in points.
+
+        The number of points in each acquired waveform record. It can change with the
+        acquisition mode (HiRes halves it at some timebases) and, in automatic horizontal
+        mode, with the timebase, so read it after changing those settings.
+        """,
+        get_process=int,
+        validator=strict_range,
+        values=(1, 2147483647),
+    )
+
     roll_mode = Instrument.control(
         'HORizontal:ROLL?', 'HORizontal:ROLL %s',
         """Sets or queries whether Roll Mode is enabled.

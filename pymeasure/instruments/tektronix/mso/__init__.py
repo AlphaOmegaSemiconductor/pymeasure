@@ -8,3 +8,4 @@ MSO58B, MSO58LP)
 '''
 
 from .tektronix_common_base_scope import TektronixBaseScope
+from .tektronix_common_base_waveform_transfer import Waveform, WaveformPreamble

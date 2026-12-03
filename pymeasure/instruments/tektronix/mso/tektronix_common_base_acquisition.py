@@ -22,6 +22,9 @@
 # THE SOFTWARE.
 #
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
@@ -180,15 +183,6 @@ class Acquisition(sub_system.CommandGroupSubSystem):
         values=(1, 2147483647)
     )
 
-    record_length = Instrument.control(
-        'ACQuire:RECOrdlength?', 'ACQuire:RECOrdlength %d',
-        """Sets or queries the record length for acquisition.
-        
-        Specifies the number of data points in each waveform record.
-        Available values depend on the oscilloscope model and memory depth.
-        """
-    )
-
     roll = Instrument.control(
         'ACQuire:ROLL?', 'ACQuire:ROLL %s',
         """Sets or queries the Roll Mode state.
@@ -272,6 +266,23 @@ class Acquisition(sub_system.CommandGroupSubSystem):
         validator=strict_discrete_set,
         values=("RUN", "STOP", "ON", "OFF", "1", "0", 1, 0)
     )
+
+    @contextmanager
+    def stopped(self) -> Iterator[None]:
+        """Stop acquisition for the duration of a ``with`` block, then restore the run state.
+
+        Use it to read several sources from one acquisition: while the scope runs,
+        each transfer can come from a different trigger. Acquisition is restarted on
+        exit only if it was running on entry, including when the block raises.
+        """
+        was_running = self.state == 1
+        self.state = "STOP"
+        self.ask("*OPC?")
+        try:
+            yield
+        finally:
+            if was_running:
+                self.state = "RUN"
 
     stop_after = Instrument.control(
         'ACQuire:STOPAfter?', 'ACQuire:STOPAfter %s',
