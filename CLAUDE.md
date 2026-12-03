@@ -10,7 +10,15 @@ Before creating or editing any `.py` files, read `~\projects_nw\Claude\python\ru
 - Google-style docstrings
 - Windows-first platform considerations
 
-Note: pymeasure targets Python 3.8–3.12, so use `Optional[str]` instead of `str | None` and avoid Python 3.10+ syntax in library code.
+This fork requires Python 3.10+ (`requires-python = ">=3.10"`; CI tests 3.10–3.12). In new and
+edited code:
+- Use `X | None` and `X | Y`, never `Optional`/`Union`.
+- Use builtin generics (`list[str]`, `dict[str, int]`, `tuple[int, ...]`) and import abstract
+  types from `collections.abc` (`Iterator`, `Sequence`, `Callable`), not `typing`.
+- Do not use 3.11+ features in library code: `typing.Self`, `ExceptionGroup`/`except*`,
+  `tomllib`, PEP 695 `type`/generic-parameter syntax.
+- Existing upstream code still carries pre-3.10 style; modernise it only in code you are
+  already changing.
 
 ## Commands
 
