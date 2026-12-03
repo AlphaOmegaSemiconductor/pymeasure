@@ -25,12 +25,23 @@
 
 from contextlib import AbstractContextManager
 
+import pytest
+
 from pymeasure.instruments.tektronix.mso import TektronixBaseScope
 from pymeasure.test import expected_protocol
 
-# Commands the constructor sends while preparing the screenshot temp directory.
+# FILESystem:LDIR? replies captured from an MSO58B (FW 2.0.3.950), trimmed.
+LDIR_WITH_TEMP = (
+    '"Tek000.png;FILE;208344;2024-04-11;11:29:04",'
+    '"temp;DIR;4096;2026-11-12;17:43:52"'
+)
+LDIR_WITHOUT_TEMP = '"Tek000.png;FILE;208344;2024-04-11;11:29:04"'
+
+# Commands the constructor sends while preparing the screenshot temp directory,
+# when the directory already exists.
 INIT = [
-    ('FILESystem:MKDir "C:/temp"', None),
+    ('FILESystem:CWD "C:/"', None),
+    ("FILESystem:LDIR?", LDIR_WITH_TEMP),
     ('FILESystem:CWD "C:/temp"', None),
     ("FILESystem:DIR?", '""'),
 ]
@@ -39,6 +50,37 @@ INIT = [
 def _scope(comm_pairs: list[tuple]) -> AbstractContextManager[TektronixBaseScope]:
     """``expected_protocol`` for :class:`TektronixBaseScope` with the init traffic prepended."""
     return expected_protocol(TektronixBaseScope, INIT + comm_pairs)
+
+
+# --- Construction: screenshot temp directory ------------------------------------
+
+
+def test_init_does_not_mkdir_existing_temp_dir():
+    with _scope([]):
+        pass  # INIT holds no MKDir; any extra write would fail the protocol
+
+
+@pytest.mark.parametrize("listing", [
+    LDIR_WITHOUT_TEMP,
+    '"temp;FILE;12;2026-11-12;17:43:52"',  # a file named temp is not a directory
+    '""',  # empty root
+])
+def test_init_creates_missing_temp_dir(listing):
+    pairs = [
+        ('FILESystem:CWD "C:/"', None),
+        ("FILESystem:LDIR?", listing),
+        ('FILESystem:MKDir "C:/temp"', None),
+        ('FILESystem:CWD "C:/temp"', None),
+        ("FILESystem:DIR?", '""'),
+    ]
+    with expected_protocol(TektronixBaseScope, pairs):
+        pass
+
+
+def test_directory_exists_is_case_insensitive():
+    pairs = [('FILESystem:CWD "C:/"', None), ("FILESystem:LDIR?", '"TEMP;DIR;4096;x;y"')]
+    with _scope(pairs) as scope:
+        assert scope._directory_exists("C:/temp")
 
 
 # --- Acquisition --------------------------------------------------------------

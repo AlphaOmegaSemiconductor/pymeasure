@@ -24,6 +24,7 @@
 #
 import logging
 import pathlib
+import re
 import time
 from typing import Callable
 
@@ -121,15 +122,33 @@ class TektronixBaseScope(IEEE4882Mixin, Instrument):
                             dir_path: str = "C:/temp", 
                             hook_log: Callable|None = hook, 
                             ) -> None:
-        """Create temp directory and clear any existing files."""
-        # Create directory on scope (will not error if it already exists)
-        try:
+        """Create the scope-side temp directory if it is missing, then clear its files.
+
+        ``FILESystem:MKDir`` on an existing directory leaves error 257 in the event
+        queue, so the directory is only created after checking it does not exist.
+        """
+        if self._directory_exists(dir_path):
+            if hook_log: hook_log('info', f"Scope temp directory exists: {dir_path}")
+        else:
             self.write(f'FILESystem:MKDir "{dir_path}"')
-            if hook_log: hook_log('info', f"Scope temp directory ready: {dir_path}")
-        except Exception as e:
-            if hook_log: hook_log('error', f"Note: {e} (directory may already exist)")
-        # Clear all files in the temp directory
+            if hook_log: hook_log('info', f"Scope temp directory created: {dir_path}")
         self._clear_temp_directory(dir_path)
+
+    def _directory_exists(self, dir_path: str) -> bool:
+        """Return True if ``dir_path`` exists on the scope's filesystem as a directory.
+
+        Lists the parent with ``FILESystem:LDIR?``, whose entries read
+        ``"name;DIR;size;date;time"``. A *file* of the same name does not count.
+        Leaves the scope's working directory at the parent.
+        """
+        parent, _, name = dir_path.rstrip("/").rpartition("/")
+        self.write(f'FILESystem:CWD "{parent}/"')
+        listing = self.ask("FILESystem:LDIR?")
+        for entry in re.findall(r'"([^"]*)"', listing):
+            entry_name, _, rest = entry.partition(";")
+            if entry_name.casefold() == name.casefold() and rest.startswith("DIR;"):
+                return True
+        return False
 
 
     def _clear_temp_directory(self, 
