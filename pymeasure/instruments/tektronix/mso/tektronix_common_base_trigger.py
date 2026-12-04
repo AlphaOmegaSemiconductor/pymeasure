@@ -118,14 +118,13 @@ class Trigger(sub_system.CommandGroupSubSystem):
         self._b_level = TriggerLevels(self, 'B', parent.analog_channels_count)
 
     # Force trigger
-    force = Instrument.setting(
-        'TRIGger:FORCe',
+    def force(self) -> None:
         """Forces a trigger event to occur.
-        
+
         Creates an immediate trigger event, regardless of whether trigger conditions
         are met. This is useful for single-shot acquisitions.
         """
-    )
+        self.write("TRIGger FORCe")
 
     # Trigger A properties (most commonly used trigger)
     a_edge_coupling = Instrument.control(
@@ -389,28 +388,18 @@ class Trigger(sub_system.CommandGroupSubSystem):
     )
 
     # Set trigger to 50% automatically
-    set_level = Instrument.setting(
-        'TRIGger:A SETLevel',
+    def set_level(self) -> None:
         """Sets the A trigger level automatically to 50% of the signal range.
-        
+
         Automatically adjusts the trigger level to the midpoint of the signal
         amplitude on the selected source.
         """
-    )
+        self.write("TRIGger:A SETLevel")
 
-    b_set_level = Instrument.setting(
-        'TRIGger:B SETLevel',
+    def b_set_level(self) -> None:
         """Sets the B trigger level automatically to 50% of the signal range.
-        
+
         Automatically adjusts the B trigger level to the midpoint of the signal
         amplitude on the selected source.
         """
-    )
-
-    b_reset = Instrument.setting(
-        'TRIGger:B:RESET',
-        """Resets the B trigger to its default settings.
-        
-        Returns all B trigger settings to factory defaults.
-        """
-    )
+        self.write("TRIGger:B SETLevel")

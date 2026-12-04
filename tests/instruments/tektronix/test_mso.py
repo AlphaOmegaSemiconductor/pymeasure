@@ -158,6 +158,27 @@ def test_acquisition_stopped_restarts_when_the_block_raises():
                 raise RuntimeError
 
 
+# --- Command-only actions -----------------------------------------------------------
+
+# Headers checked against an MSO58B (FW 2.0.3.950): each is accepted with *ESR? == 0.
+# TRIGger:FORCe, MEASUrement:DELete ALL and MEASUrement:STATIstics CLEar are rejected
+# (errors 113, 104, 113), as is TRIGger:B:RESET (109, it takes arguments).
+
+
+@pytest.mark.parametrize("subsystem, method, command", [
+    ("acquisition", "run", "ACQuire:STATE RUN"),
+    ("acquisition", "stop", "ACQuire:STATE STOP"),
+    ("display", "persistence_reset", "DISplay:PERSistence:RESET"),
+    ("measure", "delete_all", "MEASUrement:DELETEALL"),
+    ("trigger", "force", "TRIGger FORCe"),
+    ("trigger", "set_level", "TRIGger:A SETLevel"),
+    ("trigger", "b_set_level", "TRIGger:B SETLevel"),
+])
+def test_command_only_action_writes_its_command(subsystem, method, command):
+    with _scope([(command, None)]) as scope:
+        assert getattr(getattr(scope, subsystem), method)() is None
+
+
 # --- Horizontal -----------------------------------------------------------------
 
 

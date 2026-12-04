@@ -238,13 +238,12 @@ class Display(sub_system.CommandGroupSubSystem):
         values=["OFF", "AUTO", "INFPERSIST", "INFP", "VARPERSIST", "VARP", "CLEAR"]
     )
 
-    persistence_reset = Instrument.setting(
-        'DISplay:PERSistence:RESET',
+    def persistence_reset(self) -> None:
         """Clears the persistence data.
-        
+
         Removes all accumulated persistence points from the display.
         """
-    )
+        self.write("DISplay:PERSistence:RESET")
 
     var_persist = Instrument.control(
         'DISplay:VARpersist?', 'DISplay:VARpersist %g',

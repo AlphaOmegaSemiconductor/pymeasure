@@ -49,13 +49,12 @@ class Measurement(sub_system.CommandGroupSubSystem):
         """
     )
 
-    delete_all = Instrument.setting(
-        'MEASUrement:DELete ALL',
+    def delete_all(self) -> None:
         """Deletes all measurements.
-        
+
         Removes all measurement definitions from the instrument.
         """
-    )
+        self.write("MEASUrement:DELETEALL")
 
     # Add new measurement
     def add_measurement(self, meas_type: str, source1: str = None, source2: str = None):
@@ -216,14 +215,6 @@ class Measurement(sub_system.CommandGroupSubSystem):
         """,
         validator=validators.strict_range,
         values=(2, 1000)
-    )
-
-    statistics_clear = Instrument.setting(
-        'MEASUrement:STATIstics CLEar',
-        """Clears all measurement statistics.
-        
-        Resets the statistics accumulators for all measurements.
-        """
     )
 
     # Population limit

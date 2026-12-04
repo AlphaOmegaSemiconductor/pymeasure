@@ -240,21 +240,19 @@ class Acquisition(sub_system.CommandGroupSubSystem):
     )
 
     # Start/Stop commands
-    run = Instrument.setting(
-        'ACQuire:STATE RUN',
+    def run(self) -> None:
         """Starts acquisitions.
-        
+
         Starts the acquisition system and enables the TRIGGER system.
         """
-    )
+        self.write("ACQuire:STATE RUN")
 
-    stop = Instrument.setting(
-        'ACQuire:STATE STOP',
+    def stop(self) -> None:
         """Stops acquisitions.
-        
+
         Stops the acquisition system and disables the TRIGGER system.
         """
-    )
+        self.write("ACQuire:STATE STOP")
 
     state = Instrument.control(
         'ACQuire:STATE?', 'ACQuire:STATE %s',
