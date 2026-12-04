@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Python Rules
 
-Before creating or editing any `.py` files, read `~\projects_nw\Claude\python\rules.md`. Key constraints for this repo:
+Constraints for `.py` files in this repo:
 - Type-hint all function signatures
 - Use `pathlib.Path` over `os.path`
 - Google-style docstrings
