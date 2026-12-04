@@ -63,7 +63,7 @@ def hook(msg, payload):
 FILE_SAVE_DIR_PATH = pathlib.Path.home() / r"Pictures\scope_capture"
 
 class TektronixBaseScope(IEEE4882Mixin, Instrument):
-    f""" Represents the {MFG} {MODEL} Oscilloscope 
+    """ Represents a Tektronix 4/5/6 Series MSO Oscilloscope
     and provides a high-level interface for interacting with the instrument.
     
     This base should apply to:

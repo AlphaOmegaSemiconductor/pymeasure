@@ -28,7 +28,7 @@ MFG = "Tektronix"
 MODEL = "MSO58"
 
 class MSO58(TektronixBaseScope):
-    f""" Represents the {MFG} {MODEL} Oscilloscope 
+    """ Represents the Tektronix MSO58 Oscilloscope
     and provides a high-level interface for interacting with the instrument.
     """
     analog_channels_count = 8

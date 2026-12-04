@@ -30,7 +30,7 @@ MFG = "Tektronix"
 MODEL = "MSO54"
 
 class MSO54(TektronixBaseScope):
-    f""" Represents the {MFG} {MODEL} Oscilloscope 
+    """ Represents the Tektronix MSO54 Oscilloscope
     and provides a high-level interface for interacting with the instrument.
     """
         #TODO double check these numbers

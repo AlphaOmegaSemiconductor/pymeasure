@@ -32,6 +32,7 @@ from pyvisa import constants as visa_constants
 from pyvisa.errors import VisaIOError
 from pyvisa.resources import MessageBasedResource
 
+from pymeasure.instruments.tektronix import MSO44, MSO54, MSO58
 from pymeasure.instruments.tektronix.mso import TektronixBaseScope, WaveformPreamble
 from pymeasure.instruments.tektronix.mso.tektronix_common_base_waveform_transfer import (
     PREAMBLE_QUERY,
@@ -58,6 +59,21 @@ INIT = [
 def _scope(comm_pairs: list[tuple]) -> AbstractContextManager[TektronixBaseScope]:
     """``expected_protocol`` for :class:`TektronixBaseScope` with the init traffic prepended."""
     return expected_protocol(TektronixBaseScope, INIT + comm_pairs)
+
+
+# --- Class docstrings -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cls, text", [
+    (TektronixBaseScope, "Tektronix"),
+    (MSO44, "MSO44"),
+    (MSO54, "MSO54"),
+    (MSO58, "MSO58"),
+])
+def test_class_has_a_docstring_naming_the_model(cls, text):
+    # An f-string in the docstring position is an expression, so __doc__ is None.
+    assert cls.__doc__
+    assert text in cls.__doc__
 
 
 # --- Construction: screenshot temp directory ------------------------------------
