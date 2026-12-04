@@ -21,7 +21,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 #
-"""Waveform transfer (``DATa``, ``WFMOutpre`` and ``CURVe?``) for 4/5/6 Series MSOs."""
+"""Waveform transfer (``DATa``, ``WFMOutpre`` and ``CURVe?``) for 4/5/6 Series MSOs.
+
+Validated on the MSO58B, FW 2.0.3.950: channels, MATH, a REF recalled from a channel
+and a REF recalled from a MATH waveform. Other models are untested.
+"""
 
 import logging
 from dataclasses import dataclass, field
@@ -49,10 +53,20 @@ _NUMPY_KIND = {"RI": "i", "RP": "u", "FP": "f"}
 # raises error 221 ("Encoding for this source must be ASCII or a binary floating
 # point encoding") and sends nothing. A REF recalled from an analog channel is the
 # opposite: it rejects floating point (error 221, "Data width for this source must
-# be 1 or 2"), so REF transfers as integer like a channel. Both verified on an
-# MSO58B (FW 2.0.3.950). The WFMOutpre:BN_Fmt? reply cannot be used to choose:
-# set to a mismatched encoding, it depends on which source was configured before.
+# be 1 or 2"). A REF recalled from a MATH waveform is float again: with 2-byte
+# integer encoding CURVe? raises error 221 ("Data width must be 4 or 8 bytes for
+# this source") and sends nothing. All verified on an MSO58B (FW 2.0.3.950).
+# MATH is float by name. A REF is not: which one it holds is not in its name, and
+# the WFMOutpre:BN_Fmt? and BYT_Nr? replies cannot be used to choose, because for a
+# REF they echo the encoding that was requested (a REF recalled from CH1 answers FP
+# to a float request). WFMOutpre:YMUlt? can: float data carries no integer scaling,
+# so it is exactly 1 whatever encoding or width was requested, while an integer
+# record has the volts-per-level of its channel (e.g. 15.625E-6 at 2 bytes, 4E-3 at
+# 1 byte). An integer record would need 1 unit per digitizer level to be mistaken
+# for float.
 _FLOAT_SOURCE_PREFIXES = ("MATH",)
+_REF_PREFIX = "REF"
+_FLOAT_Y_MULTIPLIER = 1.0
 _FLOAT_WIDTH = 4  # float32. With no width set, the scope may pick 8 (float64).
 
 
@@ -187,8 +201,8 @@ class WaveformTransfer(sub_system.CommandGroupSubSystem):
     integers (1 or 2 bytes per point). In Sample acquisition mode the digitizer is
     8-bit, so 2-byte transfers carry the same information padded to 16 bits. In
     HiRes or Average mode the 2-byte transfer carries the extra resolution. MATH
-    sources transfer as 32-bit floats. A REF recalled from a MATH waveform has not
-    been tested.
+    sources, and REF waveforms recalled from a MATH waveform, transfer as 32-bit
+    floats. :meth:`configure` tells the two kinds of REF apart by ``WFMOutpre:YMUlt?``.
     """
 
     data_encoding = Instrument.control(
@@ -356,8 +370,9 @@ class WaveformTransfer(sub_system.CommandGroupSubSystem):
             start: First record point, 1-based.
             stop: Last record point, inclusive. Defaults to the whole record
                 (:attr:`Horizontal.record_length`).
-            byte_width: 1 or 2 bytes per point for channels and REF waveforms.
-                Ignored for MATH sources, which transfer as 32-bit floats.
+            byte_width: 1 or 2 bytes per point for channels and REF waveforms
+                recalled from them. Ignored for MATH sources and REF waveforms
+                recalled from MATH, which transfer as 32-bit floats.
 
         Raises:
             ValueError: If the source is not available (not displayed), the range is
@@ -378,7 +393,7 @@ class WaveformTransfer(sub_system.CommandGroupSubSystem):
             raise ValueError(f"start ({start}) is after stop ({stop})")
 
         self.data_source = source
-        if source.startswith(_FLOAT_SOURCE_PREFIXES):
+        if source.startswith(_FLOAT_SOURCE_PREFIXES) or self._ref_holds_float(source):
             self.data_encoding = "SFPBINARY"
             self.data_width = _FLOAT_WIDTH
         else:
@@ -386,6 +401,17 @@ class WaveformTransfer(sub_system.CommandGroupSubSystem):
             self.data_width = byte_width
         self.data_start = start
         self.data_stop = stop
+
+    def _ref_holds_float(self, source: str) -> bool:
+        """Whether ``source``, already selected as :attr:`data_source`, is a REF holding float data.
+
+        A REF recalled from a MATH waveform does; one recalled from a channel does
+        not. See the note at ``_FLOAT_SOURCE_PREFIXES`` for why ``YMUlt?`` is the query used.
+        """
+        return (
+            source.startswith(_REF_PREFIX)
+            and self.wfm_y_multiplier == _FLOAT_Y_MULTIPLIER
+        )
 
     def read_preamble(self) -> WaveformPreamble:
         """Read the preamble of the next transfer in a single query."""

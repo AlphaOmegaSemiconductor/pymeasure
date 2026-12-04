@@ -375,13 +375,37 @@ def test_fetch_math_uses_float32():
     assert np.array_equal(w.values, MATH_VALUES)
 
 
-def test_fetch_ref_uses_integer_encoding():
-    pairs = _configure_pairs("REF1", "SRIBINARY", 2, 1, 8) + [
-        (PREAMBLE_QUERY, HIRES_PREAMBLE),
-        ("CURVe?", _block(HIRES_PAYLOAD)),
+def _ref_fetch_pairs(ymult: str, encoding: str, width: int, preamble: str, payload: bytes):
+    """Protocol of ``fetch("REF1", stop=8)``: the REF's YMUlt? decides the encoding."""
+    available = "CH1,MATH1,REF1"
+    return [
+        ("DATa:SOUrce:AVAILable?", available),
+        ("DATa:SOUrce REF1", None),
+        ("WFMOutpre:YMUlt?", ymult),
+        (f"DATa:ENCdg {encoding}", None),
+        (f"DATa:WIDth {width}", None),
+        ("DATa:STARt 1", None),
+        ("DATa:STOP 8", None),
+        (PREAMBLE_QUERY, preamble),
+        ("CURVe?", _block(payload)),
     ]
+
+
+def test_fetch_ref_from_a_channel_uses_integer_encoding():
+    # YMUlt? of a REF recalled from CH1 is the channel's volts per level (MSO58B).
+    pairs = _ref_fetch_pairs("15.6250E-6", "SRIBINARY", 2, HIRES_PREAMBLE, HIRES_PAYLOAD)
     with _scope(pairs) as scope:
         assert scope.waveforms.fetch("REF1", stop=8).raw.dtype == np.dtype("<i2")
+
+
+def test_fetch_ref_from_math_uses_float32():
+    # YMUlt? of a REF recalled from MATH1 is exactly 1, whatever encoding was
+    # requested (MSO58B). With integer encoding CURVe? fails with event 221.
+    pairs = _ref_fetch_pairs("1.0000", "SFPBINARY", 4, MATH_PREAMBLE, MATH_VALUES.tobytes())
+    with _scope(pairs) as scope:
+        w = scope.waveforms.fetch("REF1", stop=8)
+    assert w.raw.dtype == np.dtype("<f4")
+    assert np.array_equal(w.values, MATH_VALUES)
 
 
 def test_fetch_rejects_unavailable_source_before_selecting_it():
