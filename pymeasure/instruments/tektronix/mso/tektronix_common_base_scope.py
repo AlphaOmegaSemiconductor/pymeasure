@@ -60,6 +60,13 @@ def hook(msg, payload):
     print(msg, " : ", payload)
 
 
+# A message that echoes the offending command ends with that command's line terminator:
+# a real CR, and the two characters backslash and n for the LF.
+TRAILING_TERMINATOR = re.compile(r"(?:\s|\\[nr])+$")
+
+# Event code of EVMsg?'s "new events pending *ESR?" reply (not an error).
+EVENTS_PENDING = 1
+
 FILE_SAVE_DIR_PATH = pathlib.Path.home() / r"Pictures\scope_capture"
 
 class TektronixBaseScope(IEEE4882Mixin, Instrument):
@@ -348,19 +355,50 @@ class TektronixBaseScope(IEEE4882Mixin, Instrument):
         return img_data
     
     
-    #TODO Read the programmer manual and implement 
+    @property
+    def next_error(self) -> tuple[int, str]:
+        """Get the oldest event in the scope's event queue, removing it from the queue.
 
-    next_error = Instrument.measurement(
-        "PLACEHOLDER CMD",
-        """Get the next error in the queue.
+        Reads ``EVMsg?``, whose reply is ``<code>,"<message>"``. The scope holds new
+        events back until ``*ESR?`` is read: while any are pending, ``EVMsg?`` answers
+        ``1,"No events to report - new events pending *ESR?"``. That reply is
+        handled here by reading ``*ESR?`` once and asking again. ``*ESR?`` is not
+        read otherwise, because reading it while older events are still queued
+        discards them.
+
         If you want to read and log all errors, use :meth:`check_errors` instead.
-        """,
-    )
 
-
-    def check_errors(self):
-        """ Read all errors from the instrument.
-
-        :return: List of error entries.
+        Returns:
+            ``(code, message)`` with the outer quotes of the message removed, and the
+            line terminator of an echoed command removed from its end. The rest is
+            left as the scope sent it, including ``;`` and doubled quotes.
+            ``(0, "No events to report - queue empty")`` when the queue is empty.
         """
-        pass
+        code, message = self._read_event()
+        if code == EVENTS_PENDING:
+            self.ask("*ESR?")
+            code, message = self._read_event()
+        return code, message
+
+    def check_errors(self) -> list[tuple[int, str]]:
+        """Read and log every event in the queue, until it is empty.
+
+        Overrides :meth:`Instrument.check_errors` only because that one raises
+        ``NotImplementedError`` unless ``self.SCPI`` is true, and :class:`IEEE4882Mixin`
+        sets it false. The loop is the same.
+
+        Returns:
+            The ``(code, message)`` entries read, oldest first.
+        """
+        errors = []
+        while (error := self.next_error)[0] != 0:
+            logger.error(f"{self.name}: {error[0]}, {error[1]}")
+            errors.append(error)
+        return errors
+
+    def _read_event(self) -> tuple[int, str]:
+        """Query ``EVMsg?`` once and split the reply at its first comma."""
+        code, _, message = self.ask("EVMsg?").strip().partition(",")
+        if len(message) >= 2 and message.startswith('"') and message.endswith('"'):
+            message = TRAILING_TERMINATOR.sub("", message[1:-1])
+        return int(code), message

@@ -463,3 +463,74 @@ def test_get_waveforms_restarts_acquisition_when_a_source_fails():
     with _scope(pairs) as scope:
         with pytest.raises(ValueError):
             scope.get_waveforms(["CH2"], stop=8)
+
+
+# --- Error queue ------------------------------------------------------------------------
+
+# EVMsg? replies captured from an MSO58B (FW 2.0.3.950). A message that echoes the
+# offending command ends with the command's line terminator (a real CR, and the two
+# characters backslash and n for the LF). Messages contain `;` and doubled quotes.
+EMPTY_QUEUE = '0,"No events to report - queue empty"'
+EVENTS_PENDING_REPLY = '1,"No events to report - new events pending *ESR?"'
+ENUM_ERROR = '141,"Invalid character data; Invalid enumeration; DATa:SOUrce CH2\r\\n"'
+MKDIR_ERROR = (
+    '257,"File name error; The destination already contains a folder named; '
+    'FILESystem:MKDir ""C:/temp""\\n"'
+)
+HEADER_ERROR = '113,"Undefined header; Command not found; NOTAHEADER\r"'
+
+
+def test_next_error_on_an_empty_queue():
+    with _scope([("EVMsg?", EMPTY_QUEUE)]) as scope:
+        assert scope.next_error == (0, "No events to report - queue empty")
+
+
+def test_next_error_returns_code_and_message_without_outer_quotes():
+    with _scope([("EVMsg?", ENUM_ERROR)]) as scope:
+        assert scope.next_error == (
+            141, "Invalid character data; Invalid enumeration; DATa:SOUrce CH2")
+
+
+def test_next_error_keeps_semicolons_and_doubled_quotes_in_the_message():
+    with _scope([("EVMsg?", MKDIR_ERROR)]) as scope:
+        code, message = scope.next_error
+    assert code == 257
+    assert message == (
+        'File name error; The destination already contains a folder named; '
+        'FILESystem:MKDir ""C:/temp""')
+
+
+def test_next_error_strips_a_trailing_carriage_return():
+    with _scope([("EVMsg?", HEADER_ERROR)]) as scope:
+        assert scope.next_error == (113, "Undefined header; Command not found; NOTAHEADER")
+
+
+def test_next_error_reads_esr_when_new_events_are_pending():
+    pairs = [("EVMsg?", EVENTS_PENDING_REPLY), ("*ESR?", "48"), ("EVMsg?", ENUM_ERROR)]
+    with _scope(pairs) as scope:
+        assert scope.next_error[0] == 141
+
+
+def test_next_error_does_not_read_esr_while_older_events_are_queued():
+    # Reading *ESR? with events still queued discards them (probed on the MSO58B).
+    with _scope([("EVMsg?", ENUM_ERROR), ("EVMsg?", HEADER_ERROR)]) as scope:
+        assert scope.next_error[0] == 141
+        assert scope.next_error[0] == 113
+
+
+def test_check_errors_on_an_empty_queue():
+    with _scope([("EVMsg?", EMPTY_QUEUE)]) as scope:
+        assert scope.check_errors() == []
+
+
+def test_check_errors_returns_every_event_then_stops():
+    pairs = [
+        ("EVMsg?", EVENTS_PENDING_REPLY),
+        ("*ESR?", "48"),
+        ("EVMsg?", ENUM_ERROR),
+        ("EVMsg?", MKDIR_ERROR),
+        ("EVMsg?", EMPTY_QUEUE),
+    ]
+    with _scope(pairs) as scope:
+        errors = scope.check_errors()
+    assert [code for code, _ in errors] == [141, 257]
