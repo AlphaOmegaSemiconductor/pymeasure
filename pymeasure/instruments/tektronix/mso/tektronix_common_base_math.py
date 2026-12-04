@@ -40,14 +40,28 @@ class Math(sub_system.CommandGroupSubSystem):
     """
 
     # Add/delete math waveforms
-    def add_math(self):
+    def add_math(self, name: str) -> None:
         """
         Adds a new math waveform.
-        
-        Returns:
-            Math waveform identifier (e.g., "MATH1")
+
+        ``MATH:ADDNew`` is a command with no query form, and it requires the name:
+        without one the scope reports error 109 (missing parameter) and creates
+        nothing (MSO58B, FW 2.0.3.950).
+
+        Args:
+            name: Name of the new math waveform, ``"MATH<n>"`` with n >= 1
+                (e.g., "MATH1"). :meth:`list` shows which names are taken.
         """
-        return self.parent.ask('MATH:ADDNew')
+        self.parent.write(f'MATH:ADDNew "{name}"')
+
+    def _next_free_name(self) -> str:
+        """Returns the lowest ``MATH<n>`` name that is not in :attr:`list`."""
+        reply = self.parent.ask('MATH:LIST?').strip()  # "NONE" or "MATH1,MATH3"
+        taken = {item.strip().upper() for item in reply.split(",")}
+        n = 1
+        while f"MATH{n}" in taken:
+            n += 1
+        return f"MATH{n}"
 
     def delete_math(self, math_id: str):
         """
@@ -436,7 +450,8 @@ class Math(sub_system.CommandGroupSubSystem):
         Returns:
             Math waveform identifier
         """
-        math_id = self.add_math()
+        math_id = self._next_free_name()
+        self.add_math(math_id)
         self.set_math_define(math_id, f"{source1}+{source2}")
         if label:
             self.set_math_label(math_id, label)
@@ -454,7 +469,8 @@ class Math(sub_system.CommandGroupSubSystem):
         Returns:
             Math waveform identifier
         """
-        math_id = self.add_math()
+        math_id = self._next_free_name()
+        self.add_math(math_id)
         self.set_math_define(math_id, f"{source1}-{source2}")
         if label:
             self.set_math_label(math_id, label)
@@ -472,7 +488,8 @@ class Math(sub_system.CommandGroupSubSystem):
         Returns:
             Math waveform identifier
         """
-        math_id = self.add_math()
+        math_id = self._next_free_name()
+        self.add_math(math_id)
         self.set_math_define(math_id, f"{source1}*{source2}")
         if label:
             self.set_math_label(math_id, label)
@@ -490,7 +507,8 @@ class Math(sub_system.CommandGroupSubSystem):
         Returns:
             Math waveform identifier
         """
-        math_id = self.add_math()
+        math_id = self._next_free_name()
+        self.add_math(math_id)
         self.configure_fft(math_id, source, window)
         if label:
             self.set_math_label(math_id, label)
@@ -507,7 +525,8 @@ class Math(sub_system.CommandGroupSubSystem):
         Returns:
             Math waveform identifier
         """
-        math_id = self.add_math()
+        math_id = self._next_free_name()
+        self.add_math(math_id)
         self.set_math_define(math_id, f"INTG({source})")
         if label:
             self.set_math_label(math_id, label)
@@ -524,7 +543,8 @@ class Math(sub_system.CommandGroupSubSystem):
         Returns:
             Math waveform identifier
         """
-        math_id = self.add_math()
+        math_id = self._next_free_name()
+        self.add_math(math_id)
         self.set_math_define(math_id, f"DIFF({source})")
         if label:
             self.set_math_label(math_id, label)

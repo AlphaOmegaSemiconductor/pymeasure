@@ -180,6 +180,56 @@ def test_command_only_action_writes_its_command(subsystem, method, command):
         assert getattr(getattr(scope, subsystem), method)() is None
 
 
+# --- Math: add and delete ---------------------------------------------------------------
+
+# MSO58B (FW 2.0.3.950): a bare MATH:ADDNew is rejected with event 109 (missing
+# parameter) and creates nothing, so the name is required. MATH:ADDNew is a command,
+# not a query: asking it would wait out the VISA timeout.
+
+
+def test_add_math_writes_the_named_command():
+    with _scope([('MATH:ADDNew "MATH1"', None)]) as scope:
+        assert scope.math.add_math("MATH1") is None
+
+
+def test_add_math_requires_a_name():
+    with _scope([]) as scope:
+        with pytest.raises(TypeError):
+            scope.math.add_math()
+
+
+def test_delete_math_writes_the_named_command():
+    with _scope([('MATH:DELete "MATH1"', None)]) as scope:
+        scope.math.delete_math("MATH1")
+
+
+@pytest.mark.parametrize("listing, name", [
+    ("NONE", "MATH1"),
+    ("MATH1", "MATH2"),
+    ("MATH1,MATH3", "MATH2"),
+    ("MATH2,MATH1", "MATH3"),
+])
+def test_create_multiply_adds_the_lowest_free_name(listing, name):
+    pairs = [
+        ("MATH:LIST?", listing),
+        (f'MATH:ADDNew "{name}"', None),
+        (f'MATH:{name}:DEFine "CH1*CH2"', None),
+    ]
+    with _scope(pairs) as scope:
+        assert scope.math.create_multiply("CH1", "CH2") == name
+
+
+def test_create_add_labels_the_new_waveform():
+    pairs = [
+        ("MATH:LIST?", "NONE"),
+        ('MATH:ADDNew "MATH1"', None),
+        ('MATH:MATH1:DEFine "CH1+CH2"', None),
+        ('MATH:MATH1:LABel:NAMe "sum"', None),
+    ]
+    with _scope(pairs) as scope:
+        assert scope.math.create_add("CH1", "CH2", label="sum") == "MATH1"
+
+
 # --- Horizontal -----------------------------------------------------------------
 
 
