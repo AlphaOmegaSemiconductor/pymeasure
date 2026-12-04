@@ -24,6 +24,7 @@
 """Protocol tests for the Tektronix 4/5/6 Series MSO base driver."""
 
 from contextlib import AbstractContextManager
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -534,3 +535,83 @@ def test_check_errors_returns_every_event_then_stops():
     with _scope(pairs) as scope:
         errors = scope.check_errors()
     assert [code for code, _ in errors] == [141, 257]
+
+
+# --- Screenshot ------------------------------------------------------------------------
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32  # the signature holds a 0x0A byte
+SCREENSHOT_MODULE = "pymeasure.instruments.tektronix.mso.tektronix_common_base_scope"
+
+
+def _screenshot_attempt(n: int, *, delete: bool) -> list[tuple]:
+    """Protocol of one screenshot attempt for the file named from ``time_ns() == n``."""
+    name = f"C:/temp/{n}.png"
+    pairs = [
+        (f'SAVE:IMAGe "{name}"', None),
+        ("*OPC?", "1"),
+        (f'FILESystem:READFile "{name}"', None),
+    ]
+    return pairs + ([(f'FILESystem:DELEte "{name}"', None)] if delete else [])
+
+
+def _screenshot_scope(monkeypatch, pairs: list[tuple], reads: list) -> tuple:
+    """Return the ``expected_protocol`` context and the VISA connection mock.
+
+    ``reads`` holds, in order, the value or exception each ``read_raw`` call gives.
+    ``time_ns`` counts up from 1, so attempt ``n`` writes ``C:/temp/<n>.png``.
+    """
+    ticks = iter(range(1, 100))
+    # Replace the module's `time`, not time.time_ns: logging also calls the latter.
+    fake_time = SimpleNamespace(time_ns=lambda: next(ticks), sleep=lambda seconds: None)
+    monkeypatch.setattr(f"{SCREENSHOT_MODULE}.time", fake_time)
+    connection = _visa_connection(visa_constants.VI_TRUE)
+    termchar_during_read: list[int] = []
+
+    def read_raw(size: int) -> bytes:
+        termchar_during_read.append(
+            connection.set_visa_attribute.call_args.args[1])
+        item = reads.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    connection.read_raw.side_effect = read_raw
+    connection.termchar_during_read = termchar_during_read
+    return _scope(pairs), connection
+
+
+def test_screenshot_is_read_with_the_termchar_disabled(monkeypatch):
+    ctx, connection = _screenshot_scope(
+        monkeypatch, _screenshot_attempt(1, delete=True), [PNG_BYTES])
+    with ctx as scope:
+        scope.adapter.connection = connection
+        assert scope.capture_screenshot(hook_log=None) == PNG_BYTES
+    assert connection.termchar_during_read == [visa_constants.VI_FALSE]
+    connection.set_visa_attribute.assert_called_with(
+        visa_constants.VI_ATTR_TERMCHAR_EN, visa_constants.VI_TRUE)
+
+
+def test_screenshot_resyncs_then_retries_once_after_a_failed_read(monkeypatch, caplog):
+    pairs = (_screenshot_attempt(1, delete=False) + [("*OPC?", "1")]
+             + _screenshot_attempt(2, delete=True))
+    failure = VisaIOError(visa_constants.StatusCode.error_timeout)
+    ctx, connection = _screenshot_scope(monkeypatch, pairs, [failure, PNG_BYTES])
+    with ctx as scope:
+        scope.adapter.connection = connection
+        with caplog.at_level("WARNING", logger=SCREENSHOT_MODULE):
+            assert scope.capture_screenshot(hook_log=None) == PNG_BYTES
+    assert connection.clear.called
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert "VI_ERROR_TMO" in caplog.records[0].getMessage()
+
+
+def test_screenshot_raises_when_the_retry_fails_too(monkeypatch):
+    pairs = (_screenshot_attempt(1, delete=False) + [("*OPC?", "1")]
+             + _screenshot_attempt(2, delete=False))
+    failure = VisaIOError(visa_constants.StatusCode.error_timeout)
+    ctx, connection = _screenshot_scope(monkeypatch, pairs, [failure, failure])
+    with ctx as scope:
+        scope.adapter.connection = connection
+        with pytest.raises(VisaIOError):
+            scope.capture_screenshot(hook_log=None)
+    assert connection.clear.call_count == 1

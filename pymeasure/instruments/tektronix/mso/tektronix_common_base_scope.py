@@ -315,14 +315,20 @@ class TektronixBaseScope(IEEE4882Mixin, Instrument):
 
     def capture_screenshot(self, hook_log: Callable|None = hook, 
                            *args, **kwargs): #, save_dir=None, filename=None, suffix='.png', bg_color="white", save_waveform=False, metadata=None):
-        ''' Returns an image of the scope screen, does not save it to disk. use save_screenshot() for that'''
+        ''' Returns an image of the scope screen, does not save it to disk. use save_screenshot() for that
+
+        If the read fails, the session is resynchronised (a failed read can leave
+        image bytes in the scope's output buffer, which a plain retry would read
+        back as the reply) and the screenshot is taken once more. A second failure
+        propagates.
+        '''
         try:
             return self._get_screenshot_hack()
         except Exception as e:
-            msg=f"_get_screenshot_hack had error {e}, we will retry once, before rasing. but still need to root cause this at some point?"
-            logger.error(msg)
+            msg = f"Screenshot read failed ({type(e).__name__}: {e}); resyncing and retrying once"
+            logger.warning(msg)
             if hook_log: hook_log("error", msg)
-            time.sleep(1)
+            self.resync()
             return self._get_screenshot_hack()
                 
 
@@ -332,7 +338,10 @@ class TektronixBaseScope(IEEE4882Mixin, Instrument):
         https://www.tek.com/en/support/faqs/how-save-and-transfer-screenshot-4-5-or-6-series-mso
 
         now use a unique filename to prevent accidental read errors, setup will mk temp dir and clean up on connect
-        
+
+        The PNG is read with the VISA termination character disabled
+        (:meth:`binary_transfer`): the PNG signature itself contains a ``0x0A`` byte,
+        which would otherwise end the read after six bytes.
         '''
         #Screen Capture on Tektronix Windows Scope
         filename = f"C:/temp/{time.time_ns()}.png" 
@@ -344,12 +353,12 @@ class TektronixBaseScope(IEEE4882Mixin, Instrument):
         # time.sleep(0.1)
         
         write_str = f'FILESystem:READFile "{filename}"'
-        self.write(write_str) # Read temp image file from instrument
-        
-        img_data = self.adapter.connection.read_raw(1024*1024) # return that read...
+        with self.binary_transfer():
+            self.write(write_str) # Read temp image file from instrument
+            img_data = self.adapter.connection.read_raw(1024*1024) # return that read...
         # time.sleep(0.05)
         write_str = f'FILESystem:DELEte "{filename}"'
-        self.adapter.write(write_str) # Remove the Temp.png file
+        self.write(write_str) # Remove the Temp.png file
         # time.sleep(0.05)
         
         return img_data
